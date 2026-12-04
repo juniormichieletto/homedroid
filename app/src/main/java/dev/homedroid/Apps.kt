@@ -33,6 +33,13 @@ class UpdateSpec(
     val venv: String? = null,
 )
 
+/** Declarative specification for authenticated first-run credential creation from the dashboard. */
+class AuthSetupSpec(
+    val kind: String,
+    val config: String,
+    val api: String,
+)
+
 /**
  * An installable app from assets/apps.json. Scripts and [run] execute inside Alpine.
  * [storagePath] is the directory in Alpine holding the app's bulk data, which the user can move
@@ -66,6 +73,8 @@ class AppDef(
     val update: UpdateSpec = UpdateSpec(if (images.isNotEmpty()) "oci" else "manual"),
     /** Whether the app can be opened directly via http://<host>:<port>. */
     val openable: Boolean = true,
+    /** Optional declarative first-run credential setup handler. */
+    val authSetup: AuthSetupSpec? = null,
 ) {
     /** Supervisor names of this app's processes. */
     val serviceNames get() = if (services.isEmpty()) listOf(id) else services.map { "$id-${it.name}" }
@@ -158,8 +167,18 @@ class Apps(ctx: Context, private val paths: Paths) {
                     arches = o.optJSONArray("arches")?.strings().orEmpty(),
                     update = updateSpec(o.optJSONObject("update"), images),
                     openable = o.optBoolean("openable", true),
+                    authSetup = authSetupSpec(o.optJSONObject("authSetup")),
                 )
             }
+        }
+
+        private fun authSetupSpec(o: JSONObject?): AuthSetupSpec? {
+            if (o == null) return null
+            val kind = o.optString("kind").trim()
+            val config = o.optString("config").trim()
+            val api = o.optString("api").trim()
+            if (kind.isEmpty() || config.isEmpty() || api.isEmpty()) return null
+            return AuthSetupSpec(kind = kind, config = config, api = api)
         }
 
         private fun updateSpec(o: JSONObject?, images: Map<String, String>): UpdateSpec {

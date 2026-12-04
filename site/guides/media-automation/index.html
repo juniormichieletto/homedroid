@@ -124,7 +124,7 @@
 <h2>How to run Radarr, Sonarr and Jellyseerr on Android: step by step</h2>
 <ol class="guide-steps">
 <li id="step-1"><h3>Install the media apps</h3><p>In Modules, install Jellyfin, qBittorrent, Prowlarr, Radarr, Sonarr and Jellyseerr. You can install them in any order. Wait for them to start.</p></li>
-<li id="step-2"><h3>Create the app logins</h3><p>Use Open on the cards. Complete Jellyfin’s setup, and set usernames and passwords in Prowlarr, Radarr and Sonarr when they first ask.</p></li>
+<li id="step-2"><h3>Create the app logins</h3><p>Prowlarr, Radarr and Sonarr stay on this phone only (127.0.0.1) until configured so nobody on your LAN can claim setup. Click Set up login in the authenticated Homedroid dashboard—or use Open on the phone—to create a username and password and expose them to your network, and finish Jellyfin’s setup wizard.</p></li>
 <li id="step-3"><h3>Add your indexers</h3><p>In Prowlarr, open Indexers → Add Indexer. Add a source you can use and save it. Homedroid links Prowlarr to Radarr and Sonarr; its indexers should appear under Settings → Indexers in those apps.</p></li>
 <li id="step-4"><h3>Finish the Seerr wizard</h3><p>Open Jellyseerr, choose Jellyfin and sign in with your Jellyfin account. Use 127.0.0.1 for the server address and 8096 for its port. Choose the libraries to sync and finish the wizard. You can skip its Radarr and Sonarr step; Homedroid adds them afterwards.</p></li>
 <li id="step-5"><h3>Request and follow a title</h3><p>Search in Seerr and select Request. Follow the queue in Radarr or Sonarr, then qBittorrent. Completed imports go to /media/Movies or /media/Shows and appear in Jellyfin.</p></li>

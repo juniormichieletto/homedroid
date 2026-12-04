@@ -367,6 +367,9 @@ class Dashboard(private val ctx: Context) {
                 .put("sharedWith", jsonArray(apps.sharing(a).map { it.name }))
             if (installed) {
                 AppUpdates.statusFor(ctx, apps, alpine, a)?.let { o.put("update", it.toJson()) }
+                if (!cfg.isDisabled(a.id)) {
+                    ArrAuth.statusFor(alpine.root, a)?.let { o.put("loginSetup", it.toJson()) }
+                }
             }
             a.serviceNames.mapNotNull(::daemon).lastOrNull()?.let { d ->
                 a.noticePattern?.let { p ->
@@ -406,6 +409,7 @@ class Dashboard(private val ctx: Context) {
             val m = list.getJSONObject(i)
             resources[m.getString("id")]?.let { m.put("resources", it.json()) }
         }
+        domains.syncAuthGatesAsync()
         return JSONObject().put("core", core).put("apps", catalog).put("job", job())
             .put("updateChecking", AppUpdates.checking)
     }
@@ -493,7 +497,7 @@ class Dashboard(private val ctx: Context) {
             return Response.ok()
         }
         val app = apps.catalog.firstOrNull { it.id == id } ?: return Response.error(404, "no module $id")
-        if (Jobs.running && action in setOf("install", "update", "remove", "clear")) return Response.error(409, "another install is running")
+        if (Jobs.running && action in setOf("install", "update", "remove", "clear", "setup-login")) return Response.error(409, "another install is running")
         when (action) {
             "install" -> ServerService.install(ctx, app)
             "update" -> {
@@ -512,6 +516,7 @@ class Dashboard(private val ctx: Context) {
                 if (library && !LibraryDeleteCore.confirmed(body.optString(LibraryDeleteCore.FIELD))) return Response.error(400, LibraryDeleteCore.REFUSED)
                 ServerService.clearData(ctx, app, library)
             }
+            "setup-login" -> return setupAppLogin(app, r)
             "enable", "disable" -> {
                 cfg.setDisabled(app.id, action == "disable")
                 ServerService.restart(ctx)
@@ -519,6 +524,30 @@ class Dashboard(private val ctx: Context) {
             else -> return Response.error(400, "unknown action $action")
         }
         return Response.ok()
+    }
+
+    private fun setupAppLogin(app: AppDef, r: Request): Response {
+        if (!apps.isInstalled(app)) return Response.error(409, "${app.name} isn't installed")
+        if (cfg.isDisabled(app.id)) return Response.error(409, "Turn ${app.name} on first")
+        val body = try {
+            r.json()
+        } catch (_: Exception) {
+            return Response.error(400, "Invalid request body")
+        }
+        val username = if (body.isNull("username")) "" else body.optString("username")
+        val password = if (body.isNull("password")) "" else body.optString("password")
+        val confirm = if (!body.has("confirmPassword") || body.isNull("confirmPassword")) null else body.optString("confirmPassword")
+        val res = ArrAuth.setupLogin(
+            alpineRoot = alpine.root,
+            app = app,
+            username = username,
+            password = password,
+            confirmPassword = confirm,
+            onRestartFallback = { app.serviceNames.mapNotNull(::daemon).lastOrNull()?.restart() },
+            onNotice = { line -> app.serviceNames.mapNotNull(::daemon).lastOrNull()?.log?.add(line) },
+        )
+        if (res.status == 200) domains.syncAuthGatesAsync(force = true)
+        return Response.json(res.body, res.status)
     }
 
     // --- moving apps between phones ----------------------------------------------------------
@@ -795,6 +824,11 @@ class Dashboard(private val ctx: Context) {
 
     companion object {
         @Volatile private var phoneInstance: Dashboard? = null
+
+        /** Re-evaluates domain auth gates after app install, clear, or restart. */
+        fun refreshDomains() {
+            phoneInstance?.domains?.syncAuthGatesAsync(force = true)
+        }
 
         /** Issue a normal session only after our own HTTP listener has started. */
         fun sessionForPhone(): String? {

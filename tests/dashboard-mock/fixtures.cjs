@@ -124,6 +124,7 @@ function createPhone({id, name, model, ips, variant = 'self', online = true, and
       def: a,
       installed: self ? ['jellyfin', 'qbittorrent', 'adguard', 'homeassistant'].includes(a.id) : a.id === 'adguard',
       enabled: true,
+      loginPending: false,
       storageDir: a.storage?.label === 'Media library' && self ? '/storage/7A1B-22F0/Homedroid/Media' : null,
       update: !self ? (a.id === 'adguard' ? {status: 'current', installedVersion: '0.107.56-r0', availableVersion: '0.107.56-r0', error: null, checkedAt: Math.floor(now() / 1000) - 300} : null)
         : a.id === 'jellyfin' ? {status: 'outdated', installedVersion: '10.10.6-r0', availableVersion: '10.10.7-r0', error: null, checkedAt: Math.floor(now() / 1000) - 300}
@@ -330,6 +331,10 @@ function modules(p) {
     const o = {id: def.id, name: def.name, description: def.description, port: def.port, openable: def.openable !== false, size: def.size || '', kind: 'app',
       installed: a.installed, enabled: a.enabled, storageLabel: def.storage?.label ?? null, storageDir: a.storageDir, sharedWith: shared};
     if (a.installed) o.update = a.update || {status: 'unknown', installedVersion: null, availableVersion: null, error: null, checkedAt: Math.floor(now() / 1000)};
+    if (a.installed && a.enabled && a.loginPending && def.authSetup?.kind === 'arr') {
+      o.loginSetup = {pending: true, localOnly: true};
+      o.notice = `click Set up login here or open ${def.name} on this phone (http://127.0.0.1:${def.port}) to create your username and password. Once set, it opens to your network automatically.`;
+    }
     if (a.installed && a.enabled && def.id === 'qbittorrent') o.notice = 'Web UI login: admin / Xk3pQ9mZ2 (temporary; set your own under Tools → Options → Web UI)';
     if (a.installed && a.enabled && def.id === 'adguard') o.notice = 'Web UI login: admin / hd7Tq2Lw · DNS on port 1053; open the setup guide to point your devices at it';
     if (a.installed && a.enabled && def.id === 'syncthing') o.notice = "Web UI login: admin / st9Km4Px · show this phone's device ID under Actions → Show ID to pair your other devices";

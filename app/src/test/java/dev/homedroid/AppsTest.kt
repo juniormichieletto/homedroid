@@ -24,11 +24,18 @@ class AppsTest {
         assertEquals("s3cret", syncthing.noticePattern!!.find("Syncthing login: admin / s3cret")!!.groupValues[1])
 
         for (id in listOf("prowlarr", "radarr", "sonarr")) {
-            val u = byId.getValue(id).update
+            val app = byId.getValue(id)
+            val u = app.update
             assertEquals("stamp", u.kind)
             assertEquals("media-stack", u.source)
             assertTrue(u.file!!.startsWith("/opt/"))
+            val auth = app.authSetup
+            assertNotNull(auth)
+            assertEquals("arr", auth!!.kind)
+            assertEquals("/var/lib/$id/config.xml", auth.config)
+            assertEquals(if (id == "prowlarr") "v1" else "v3", auth.api)
         }
+        assertNull(byId.getValue("jellyfin").authSetup)
 
         val stalwart = byId.getValue("stalwart").update
         assertEquals("stamp", stalwart.kind)

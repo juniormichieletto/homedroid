@@ -66,8 +66,11 @@ card or USB drive, the downloads and the library go there too.
 
 ## First steps
 
-1. **Create your logins.** Prowlarr, Radarr and Sonarr ask for a username and password the
-   first time you open them. Set them right away, before anyone else on your network does.
+1. **Create your logins.** Prowlarr, Radarr and Sonarr start bound to this phone only
+   (`127.0.0.1`) so no other device on your network can claim first-run setup. Either click
+   **Set up login** on the module card in the authenticated Homedroid dashboard, or open the app
+   on the phone (**Apps → Open** / `127.0.0.1`). Once your username and password are set,
+   Homedroid opens the service to your network automatically.
 2. **Add indexers in Prowlarr.** Indexers → Add Indexer. Public trackers work without an
    account. After saving, they show up in Radarr and Sonarr within a minute
    (Settings → Indexers).
@@ -127,6 +130,11 @@ they do with FlareSolverr, and Cloudflare changes its checks often. It needs the
   `/usr/local/lib/homedroid/media-stack keys` prints all of them.
 - **Updates.** These apps don't update themselves; their built-in updater is off. Use
   **Update** on the app in Homedroid when a new Homedroid release brings newer versions.
+- **Recovering a locked-out install.** If an older install of Prowlarr, Radarr or Sonarr has
+  Forms authentication enabled with no account yet, Homedroid resets it safely to local-only
+  first-run setup (`127.0.0.1`) on start — or you can run
+  `/usr/local/lib/homedroid/media-stack recover` in the terminal — while keeping any configured
+  accounts, databases, and API keys untouched.
 - **Reconnect.** To have Homedroid make a connection again, delete its marker in the terminal
   and wait a few minutes, for example
   `rm /var/lib/radarr/.homedroid-linked-qbittorrent` for Radarr's qBittorrent connection.

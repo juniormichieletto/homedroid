@@ -134,6 +134,11 @@
       "pattern": "^Homedroid media stack: (.+)$",
       "text": "$1"
     },
+    "authSetup": {
+      "kind": "arr",
+      "config": "/var/lib/prowlarr/config.xml",
+      "api": "v1"
+    },
     "update": {
       "kind": "stamp",
       "file": "/opt/Prowlarr/.homedroid-build",
@@ -169,6 +174,11 @@
     "notice": {
       "pattern": "^Homedroid media stack: (.+)$",
       "text": "$1"
+    },
+    "authSetup": {
+      "kind": "arr",
+      "config": "/var/lib/radarr/config.xml",
+      "api": "v3"
     },
     "update": {
       "kind": "stamp",
@@ -209,6 +219,11 @@
     "notice": {
       "pattern": "^Homedroid media stack: (.+)$",
       "text": "$1"
+    },
+    "authSetup": {
+      "kind": "arr",
+      "config": "/var/lib/sonarr/config.xml",
+      "api": "v3"
     },
     "update": {
       "kind": "stamp",

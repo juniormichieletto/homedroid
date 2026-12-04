@@ -7,7 +7,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const {spawn} = require('node:child_process');
+const crypto = require('node:crypto');
+const {spawn, spawnSync} = require('node:child_process');
 
 const SCRIPT = path.resolve('app/src/main/assets/media-stack.sh');
 const catalog = JSON.parse(fs.readFileSync('app/src/main/assets/apps.json', 'utf8'));
@@ -39,9 +40,26 @@ const SCHEMAS = {
 function arr(app, ver, category, store) {
   return (req, body) => {
     if (req.headers['x-api-key'] !== KEYS[app]) return [401, {}];
-    const p = req.url.replace(`/api/${ver}`, '');
+    let reqUrl = req.url;
+    if (store.urlBase) {
+      if (!reqUrl.startsWith(`${store.urlBase}/`)) return [302, {}];
+      reqUrl = reqUrl.slice(store.urlBase.length);
+    }
+    const p = reqUrl.replace(`/api/${ver}`, '');
     const list = p.split('?')[0];
     if (p === '/system/status') return [200, {version: '1'}];
+    if (p === '/config/host' && req.method === 'GET') {
+      return [200, store.hostConfig ?? {bindAddress: '127.0.0.1', authenticationMethod: 'none', username: '', password: ''}];
+    }
+    if (p === '/system/restart' && req.method === 'POST') {
+      if (store.failRestart) {
+        store.failedRestarts = (store.failedRestarts || 0) + 1;
+        return [500, {error: 'restart failed'}];
+      }
+      store.restarts = (store.restarts || 0) + 1;
+      if (store.onRestart) store.onRestart();
+      return [200, {restarting: true}];
+    }
     if (p === '/downloadclient/schema') return [200, SCHEMAS.qbt(category)];
     if (p === '/applications/schema') return [200, SCHEMAS.apps];
     if (p === '/indexerproxy/schema') return [200, SCHEMAS.proxy];
@@ -410,13 +428,97 @@ test('the Cloudflare solver is an in-app module on the port the helper connects 
   assert.ok(!catalog.some(a => a.port === 8191), 'no app uses the solver port');
 });
 
-test('first-install config.xml leaves AuthenticationMethod as None so first-run setup works', async () => {
-  assert.match(script, /<AuthenticationMethod>None<\/AuthenticationMethod>/);
-  assert.doesNotMatch(script, /<AuthenticationMethod>(Forms|Basic)<\/AuthenticationMethod>/);
-  assert.match(script, /<AuthenticationRequired>Enabled<\/AuthenticationRequired>/);
+function sha256File(filePath) {
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
 
-  // Execute the real install path for radarr, sonarr, and prowlarr with a stubbed apk and
-  // pre-stamped build marker so config.xml generation runs without downloading binaries.
+function buildRestrictedBinDir(dir, include = []) {
+  fs.mkdirSync(dir, {recursive: true});
+  const cmds = ['sh', 'awk', 'curl', 'jq', 'flock', 'tr', 'grep', 'mv', 'rm', 'cat', 'head', 'sleep', 'mkdir', 'sed', 'touch', ...include];
+  const pathDirs = (process.env.PATH || '').split(':').filter(Boolean);
+  for (const cmd of cmds) {
+    const found = pathDirs.map(d => path.join(d, cmd)).find(p => fs.existsSync(p));
+    assert.ok(found, `required test binary ${cmd} on PATH`);
+    fs.symlinkSync(found, path.join(dir, cmd));
+  }
+  return dir;
+}
+
+function createArrDb(dbPath, {users = 0} = {}) {
+  const rows = [];
+  for (let i = 1; i <= users; i++) {
+    rows.push(`INSERT INTO Users (Identifier, Username, Password, Salt, Iterations) VALUES ('id-${i}', 'user${i}', 'hash${i}', 'salt${i}', 10000);`);
+  }
+  const sql = [
+    'CREATE TABLE Users (Id INTEGER PRIMARY KEY, Identifier TEXT, Username TEXT, Password TEXT, Salt TEXT, Iterations INTEGER);',
+    'CREATE TABLE Movies (Id INTEGER PRIMARY KEY, Title TEXT);',
+    "INSERT INTO Movies (Title) VALUES ('Inception');",
+    ...rows,
+  ].join('\n');
+  const res = spawnSync('sqlite3', [dbPath], {input: sql, encoding: 'utf8'});
+  assert.equal(res.status, 0, `sqlite3 failed: ${res.stderr}`);
+  return sha256File(dbPath);
+}
+
+function setupAppRoot(tmp, app, title, {xml, binaryScript = '#!/bin/sh\nsleep 30\n'} = {}) {
+  const m = script.match(new RegExp(`^ {2}${app}/x86_64\\)\\s+v=[\\d.]+; echo "\\S+ ([0-9a-f]{64})"`, 'm'));
+  assert.ok(m, `pinned x86_64 build for ${app}`);
+  const optDir = path.join(tmp, 'opt', title);
+  fs.mkdirSync(optDir, {recursive: true});
+  fs.writeFileSync(path.join(optDir, '.homedroid-build'), m[1]);
+  fs.writeFileSync(path.join(optDir, `${title}.dll`), '');
+  fs.writeFileSync(path.join(optDir, title), binaryScript, {mode: 0o755});
+  const varDir = path.join(tmp, 'var/lib', app);
+  fs.mkdirSync(varDir, {recursive: true});
+  if (xml !== undefined) {
+    fs.writeFileSync(path.join(varDir, 'config.xml'), xml, {mode: 0o600});
+  }
+  return {optDir, varDir, configPath: path.join(varDir, 'config.xml'), markerPath: path.join(varDir, '.homedroid-lan-after-auth')};
+}
+
+function runWithEnv(args, env, ms = 15000) {
+  return new Promise(resolve => {
+    const child = spawn('sh', [SCRIPT, ...args], {env, detached: true});
+    let out = '';
+    child.stdout.on('data', d => out += d);
+    child.stderr.on('data', d => out += d);
+    const timer = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, ms);
+    child.on('close', code => { clearTimeout(timer); resolve({code, out}); });
+  });
+}
+
+function spawnDetached(args, env) {
+  const child = spawn('sh', [SCRIPT, ...args], {env, detached: true});
+  let out = '';
+  child.stdout.on('data', d => out += d);
+  child.stderr.on('data', d => out += d);
+  const closed = new Promise(resolve => child.on('close', code => resolve(code)));
+  return {
+    child,
+    getOut: () => out,
+    killAndWait: async () => {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+      await closed;
+    },
+  };
+}
+
+async function waitFor(fn, ms = 8000, msg = 'condition timed out') {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.ok(fn(), typeof msg === 'function' ? msg() : msg);
+}
+
+test('first-install config.xml binds 127.0.0.1 and sets AuthenticationMethod to None', async () => {
+  assert.match(script, /<BindAddress>127\.0\.0\.1<\/BindAddress>/);
+  assert.match(script, /<AuthenticationMethod>None<\/AuthenticationMethod>/);
+  assert.match(script, /<AuthenticationRequired>Enabled<\/AuthenticationRequired>/);
+  assert.doesNotMatch(script, /<BindAddress>\*<\/BindAddress>/);
+  assert.doesNotMatch(script, /<AuthenticationMethod>(Forms|Basic)<\/AuthenticationMethod>/);
+
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-install-'));
   const binDir = path.join(tmp, 'bin');
   fs.mkdirSync(binDir, {recursive: true});
@@ -432,22 +534,576 @@ test('first-install config.xml leaves AuthenticationMethod as None so first-run 
       const optDir = path.join(tmp, 'opt', title);
       fs.mkdirSync(optDir, {recursive: true});
       fs.writeFileSync(path.join(optDir, '.homedroid-build'), m[1]);
-      const res = await new Promise(resolve => {
-        const child = spawn('sh', [SCRIPT, 'install', id], {
-          env: {...process.env, MEDIA_STACK_ROOT: tmp, PATH: `${binDir}:${process.env.PATH}`},
-        });
-        let out = '';
-        child.stdout.on('data', d => out += d);
-        child.stderr.on('data', d => out += d);
-        child.on('close', code => resolve({code, out}));
-      });
+      const res = await runWithEnv(['install', id], {...process.env, MEDIA_STACK_ROOT: tmp, PATH: `${binDir}:${process.env.PATH}`});
       assert.equal(res.code, 0, `${id} install failed: ${res.out}`);
-      const xml = fs.readFileSync(path.join(tmp, 'var/lib', id, 'config.xml'), 'utf8');
+      const configPath = path.join(tmp, 'var/lib', id, 'config.xml');
+      const xml = fs.readFileSync(configPath, 'utf8');
+      assert.match(xml, /<BindAddress>127\.0\.0\.1<\/BindAddress>/);
       assert.match(xml, new RegExp(`<Port>${port}</Port>`));
       assert.match(xml, /<AuthenticationMethod>None<\/AuthenticationMethod>/);
       assert.match(xml, /<AuthenticationRequired>Enabled<\/AuthenticationRequired>/);
+      assert.equal(fs.statSync(configPath).mode & 0o777, 0o600);
+      assert.equal(fs.readFileSync(path.join(tmp, 'var/lib', id, '.homedroid-lan-after-auth'), 'utf8').trim(), '*');
     }
   } finally {
     fs.rmSync(tmp, {recursive: true, force: true});
+  }
+});
+
+test('media-stack run locks down an unconfigured wildcard bind before launching the app binary', async () => {
+  const apiKey = '0123456789abcdef0123456789abcdef';
+  for (const [name, xmlIn] of [
+    ['explicit wildcard', `<Config>\n  <BindAddress>*</BindAddress>\n  <Port>7878</Port>\n  <UrlBase>/movies</UrlBase>\n  <ApiKey>${apiKey}</ApiKey>\n  <AuthenticationMethod>None</AuthenticationMethod>\n</Config>\n`],
+    ['missing BindAddress', `<Config>\n  <Port>7878</Port>\n  <UrlBase>/movies</UrlBase>\n  <ApiKey>${apiKey}</ApiKey>\n  <AuthenticationMethod>None</AuthenticationMethod>\n</Config>\n`],
+  ]) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-lockdown-'));
+    let proc;
+    try {
+      const seenPath = path.join(tmp, 'seen-at-launch.xml');
+      const {markerPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {
+        xml: xmlIn,
+        binaryScript: `#!/bin/sh\ncp "$MEDIA_STACK_ROOT/var/lib/radarr/config.xml" "${seenPath}"\nexit 0\n`,
+      });
+      proc = spawnDetached(['run', 'radarr'], {
+        ...process.env,
+        MEDIA_STACK_ROOT: tmp,
+        MEDIA_STACK_AUTH_POLL: '0.1',
+      });
+      await waitFor(() => fs.existsSync(seenPath), 5000, () => proc.getOut());
+      const seen = fs.readFileSync(seenPath, 'utf8');
+      assert.match(seen, /<BindAddress>127\.0\.0\.1<\/BindAddress>/, name);
+      assert.match(seen, new RegExp(`<ApiKey>${apiKey}</ApiKey>`), name);
+      assert.match(seen, /<UrlBase>\/movies<\/UrlBase>/, name);
+      assert.equal(fs.readFileSync(markerPath, 'utf8').trim(), '*', name);
+    } finally {
+      if (proc) await proc.killAndWait();
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+});
+
+test('media-stack run promotes BindAddress to LAN after Forms or Oidc setup, while keeping External and manual BindAddress safe', async () => {
+  const fastEnv = tmp => ({
+    ...process.env,
+    MEDIA_STACK_ROOT: tmp,
+    MEDIA_STACK_AUTH_POLL: '0.1',
+    MEDIA_STACK_RESTART_DELAY: '0',
+    MEDIA_STACK_RESTART_WAIT: '0',
+  });
+
+  // 1. Forms (Radarr hashed password)
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-promote-forms-'));
+    const prev = {hostConfig: stores.radarr.hostConfig, restarts: stores.radarr.restarts, onRestart: stores.radarr.onRestart};
+    let proc;
+    try {
+      const {configPath, markerPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {
+        xml: `<Config>\n  <BindAddress>127.0.0.1</BindAddress>\n  <Port>7878</Port>\n  <ApiKey>${KEYS.radarr}</ApiKey>\n  <AuthenticationMethod>None</AuthenticationMethod>\n</Config>\n`,
+      });
+      fs.writeFileSync(markerPath, '*\n', {mode: 0o600});
+      stores.radarr.restarts = 0;
+      stores.radarr.onRestart = null;
+      stores.radarr.hostConfig = {bindAddress: '127.0.0.1', authenticationMethod: 'none', username: '', password: ''};
+
+      proc = spawnDetached(['run', 'radarr'], fastEnv(tmp));
+      await new Promise(r => setTimeout(r, 250));
+      assert.match(fs.readFileSync(configPath, 'utf8'), /<BindAddress>127\.0\.0\.1<\/BindAddress>/);
+      assert.equal(stores.radarr.restarts, 0);
+
+      // Forms selected without user credentials yet must not promote.
+      stores.radarr.hostConfig = {bindAddress: '127.0.0.1', authenticationMethod: 'forms', username: '', password: ''};
+      await new Promise(r => setTimeout(r, 250));
+      assert.match(fs.readFileSync(configPath, 'utf8'), /<BindAddress>127\.0\.0\.1<\/BindAddress>/);
+      assert.equal(stores.radarr.restarts, 0);
+
+      // User completes setup modal.
+      fs.writeFileSync(configPath, `<Config>\n  <BindAddress>127.0.0.1</BindAddress>\n  <Port>7878</Port>\n  <ApiKey>${KEYS.radarr}</ApiKey>\n  <AuthenticationMethod>Forms</AuthenticationMethod>\n</Config>\n`, {mode: 0o600});
+      stores.radarr.hostConfig = {bindAddress: '127.0.0.1', authenticationMethod: 'forms', username: 'admin', password: 'pbkdf2hash=='};
+      await waitFor(
+        () => (stores.radarr.restarts || 0) >= 1 && !fs.existsSync(markerPath) && proc.getOut().includes('Homedroid media stack: Radarr login is set and now reachable on your network.'),
+        8000,
+        () => proc.getOut()
+      );
+
+      const finalXml = fs.readFileSync(configPath, 'utf8');
+      assert.match(finalXml, /<BindAddress>\*<\/BindAddress>/);
+      assert.match(finalXml, new RegExp(`<ApiKey>${KEYS.radarr}</ApiKey>`));
+      assert.equal(stores.radarr.restarts, 1);
+    } finally {
+      if (proc) await proc.killAndWait();
+      Object.assign(stores.radarr, prev);
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+
+  // 2. Sonarr v5 PrivateValue ("********") password placeholder
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-promote-sonarr-'));
+    const prev = {hostConfig: stores.sonarr.hostConfig, restarts: stores.sonarr.restarts, onRestart: stores.sonarr.onRestart};
+    let proc;
+    try {
+      const {varDir, configPath, markerPath} = setupAppRoot(tmp, 'sonarr', 'Sonarr', {
+        xml: `<Config>\n  <BindAddress>127.0.0.1</BindAddress>\n  <Port>8989</Port>\n  <ApiKey>${KEYS.sonarr}</ApiKey>\n  <AuthenticationMethod>Forms</AuthenticationMethod>\n</Config>\n`,
+      });
+      createArrDb(path.join(varDir, 'sonarr.db'), {users: 1});
+      fs.writeFileSync(markerPath, '*\n', {mode: 0o600});
+      stores.sonarr.restarts = 0;
+      stores.sonarr.onRestart = null;
+      stores.sonarr.hostConfig = {bindAddress: '127.0.0.1', authenticationMethod: 'forms', username: 'admin', password: '********'};
+
+      proc = spawnDetached(['run', 'sonarr'], fastEnv(tmp));
+      await waitFor(
+        () => (stores.sonarr.restarts || 0) >= 1 && !fs.existsSync(markerPath) && proc.getOut().includes('Sonarr login is set and now reachable on your network.'),
+        8000,
+        () => proc.getOut()
+      );
+      assert.match(fs.readFileSync(configPath, 'utf8'), /<BindAddress>\*<\/BindAddress>/);
+      assert.equal(stores.sonarr.restarts, 1);
+    } finally {
+      if (proc) await proc.killAndWait();
+      Object.assign(stores.sonarr, prev);
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+
+  // 3. OIDC promotes to LAN
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-promote-oidc-'));
+    const prev = {hostConfig: stores.radarr.hostConfig, restarts: stores.radarr.restarts, onRestart: stores.radarr.onRestart};
+    let proc;
+    try {
+      const {configPath, markerPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {
+        xml: `<Config>\n  <BindAddress>127.0.0.1</BindAddress>\n  <Port>7878</Port>\n  <ApiKey>${KEYS.radarr}</ApiKey>\n  <AuthenticationMethod>Oidc</AuthenticationMethod>\n</Config>\n`,
+      });
+      fs.writeFileSync(markerPath, '*\n', {mode: 0o600});
+      stores.radarr.restarts = 0;
+      stores.radarr.onRestart = null;
+      stores.radarr.hostConfig = {bindAddress: '127.0.0.1', authenticationMethod: 'oidc', username: '', password: ''};
+
+      proc = spawnDetached(['run', 'radarr'], fastEnv(tmp));
+      await waitFor(
+        () => (stores.radarr.restarts || 0) >= 1 && !fs.existsSync(markerPath) && proc.getOut().includes('Radarr login is set and now reachable on your network.'),
+        8000,
+        () => proc.getOut()
+      );
+      assert.match(fs.readFileSync(configPath, 'utf8'), /<BindAddress>\*<\/BindAddress>/);
+      assert.equal(stores.radarr.restarts, 1);
+    } finally {
+      if (proc) await proc.killAndWait();
+      Object.assign(stores.radarr, prev);
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+
+  // 4. External auth must remain on 127.0.0.1 and not restart
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-external-'));
+    const prev = {hostConfig: stores.radarr.hostConfig, restarts: stores.radarr.restarts, onRestart: stores.radarr.onRestart};
+    let proc;
+    try {
+      const {configPath, markerPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {
+        xml: `<Config>\n  <BindAddress>127.0.0.1</BindAddress>\n  <Port>7878</Port>\n  <ApiKey>${KEYS.radarr}</ApiKey>\n  <AuthenticationMethod>External</AuthenticationMethod>\n</Config>\n`,
+      });
+      fs.writeFileSync(markerPath, '*\n', {mode: 0o600});
+      stores.radarr.restarts = 0;
+      stores.radarr.onRestart = null;
+      stores.radarr.hostConfig = {bindAddress: '127.0.0.1', authenticationMethod: 'external', username: '', password: ''};
+
+      proc = spawnDetached(['run', 'radarr'], fastEnv(tmp));
+      await waitFor(
+        () => !fs.existsSync(markerPath) && proc.getOut().includes('External auth, so it stays on 127.0.0.1'),
+        8000,
+        () => proc.getOut()
+      );
+      assert.match(fs.readFileSync(configPath, 'utf8'), /<BindAddress>127\.0\.0\.1<\/BindAddress>/);
+      assert.equal(stores.radarr.restarts, 0);
+    } finally {
+      if (proc) await proc.killAndWait();
+      Object.assign(stores.radarr, prev);
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+
+  // 5. Manual BindAddress set by user must be respected
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-manual-bind-'));
+    const prev = {hostConfig: stores.radarr.hostConfig, restarts: stores.radarr.restarts, onRestart: stores.radarr.onRestart};
+    let proc;
+    try {
+      const {varDir, configPath, markerPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {
+        xml: `<Config>\n  <BindAddress>192.168.1.50</BindAddress>\n  <Port>7878</Port>\n  <ApiKey>${KEYS.radarr}</ApiKey>\n  <AuthenticationMethod>Forms</AuthenticationMethod>\n</Config>\n`,
+      });
+      createArrDb(path.join(varDir, 'radarr.db'), {users: 1});
+      fs.writeFileSync(markerPath, '*\n', {mode: 0o600});
+      stores.radarr.restarts = 0;
+      stores.radarr.onRestart = null;
+      stores.radarr.hostConfig = {bindAddress: '192.168.1.50', authenticationMethod: 'forms', username: 'admin', password: 'hash'};
+
+      proc = spawnDetached(['run', 'radarr'], fastEnv(tmp));
+      await waitFor(() => !fs.existsSync(markerPath), 8000, () => proc.getOut());
+      assert.match(fs.readFileSync(configPath, 'utf8'), /<BindAddress>192\.168\.1\.50<\/BindAddress>/);
+      assert.equal(stores.radarr.restarts, 0);
+    } finally {
+      if (proc) await proc.killAndWait();
+      Object.assign(stores.radarr, prev);
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+
+  // 6. Failed restart keeps LAN promotion pending, reverts BindAddress to 127.0.0.1, and retries cleanly
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-retry-restart-'));
+    const prev = {
+      hostConfig: stores.radarr.hostConfig,
+      restarts: stores.radarr.restarts,
+      failedRestarts: stores.radarr.failedRestarts,
+      failRestart: stores.radarr.failRestart,
+      onRestart: stores.radarr.onRestart,
+    };
+    let proc;
+    try {
+      const {varDir, configPath, markerPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {
+        xml: `<Config>\n  <BindAddress>127.0.0.1</BindAddress>\n  <Port>7878</Port>\n  <ApiKey>${KEYS.radarr}</ApiKey>\n  <AuthenticationMethod>Forms</AuthenticationMethod>\n</Config>\n`,
+      });
+      createArrDb(path.join(varDir, 'radarr.db'), {users: 1});
+      fs.writeFileSync(markerPath, '*\n', {mode: 0o600});
+      stores.radarr.restarts = 0;
+      stores.radarr.failedRestarts = 0;
+      stores.radarr.failRestart = true;
+      stores.radarr.onRestart = null;
+      stores.radarr.hostConfig = {bindAddress: '127.0.0.1', authenticationMethod: 'forms', username: 'admin', password: 'hash'};
+
+      proc = spawnDetached(['run', 'radarr'], fastEnv(tmp));
+      await waitFor(() => (stores.radarr.failedRestarts || 0) >= 1, 8000, () => proc.getOut());
+      await new Promise(r => setTimeout(r, 80));
+      assert.ok(fs.existsSync(markerPath), 'marker must stay pending when restart fails');
+      assert.match(fs.readFileSync(configPath, 'utf8'), /<BindAddress>127\.0\.0\.1<\/BindAddress>/);
+      assert.doesNotMatch(proc.getOut(), /now reachable on your network/);
+
+      stores.radarr.failRestart = false;
+      await waitFor(
+        () => (stores.radarr.restarts || 0) >= 1 && !fs.existsSync(markerPath) && proc.getOut().includes('now reachable on your network.'),
+        8000,
+        () => proc.getOut()
+      );
+      assert.match(fs.readFileSync(configPath, 'utf8'), /<BindAddress>\*<\/BindAddress>/);
+    } finally {
+      if (proc) await proc.killAndWait();
+      Object.assign(stores.radarr, prev);
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+});
+
+test('offline recovery unlocks locked-out installs on 127.0.0.1 while preserving accounts, DB, and fail-safes', async () => {
+  // Unique API key ensures up() gets HTTP 401 from the shared fake server, exercising pure offline recovery.
+  const offlineKey = '1'.repeat(32);
+
+  // A. Locked-out wildcard install with 0 users -> recovers via `recover` and `install`
+  for (const via of ['recover', 'install']) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `media-stack-offline-${via}-`));
+    const binDir = path.join(tmp, 'bin');
+    fs.mkdirSync(binDir, {recursive: true});
+    fs.writeFileSync(path.join(binDir, 'apk'), '#!/bin/sh\nif [ "$1" = "--print-arch" ]; then echo x86_64; fi\nexit 0\n', {mode: 0o755});
+    try {
+      const xml = `<Config>\n  <BindAddress>*</BindAddress>\n  <Port>7878</Port>\n  <UrlBase>/radarr</UrlBase>\n  <ApiKey>${offlineKey}</ApiKey>\n  <AuthenticationMethod>Forms</AuthenticationMethod>\n  <AuthenticationEnabled>True</AuthenticationEnabled>\n</Config>\n`;
+      const {varDir, configPath, markerPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {xml});
+      const dbPath = path.join(varDir, 'radarr.db');
+      const dbHash = createArrDb(dbPath, {users: 0});
+
+      const res = await runWithEnv([via, 'radarr'], {...process.env, MEDIA_STACK_ROOT: tmp, PATH: `${binDir}:${process.env.PATH}`});
+      assert.equal(res.code, 0, res.out);
+      const outXml = fs.readFileSync(configPath, 'utf8');
+      assert.match(outXml, /<BindAddress>127\.0\.0\.1<\/BindAddress>/);
+      assert.match(outXml, /<AuthenticationMethod>None<\/AuthenticationMethod>/);
+      assert.match(outXml, /<AuthenticationEnabled>False<\/AuthenticationEnabled>/);
+      assert.match(outXml, new RegExp(`<ApiKey>${offlineKey}</ApiKey>`));
+      assert.match(outXml, /<UrlBase>\/radarr<\/UrlBase>/);
+      assert.equal(fs.statSync(configPath).mode & 0o777, 0o600);
+      assert.equal(fs.readFileSync(markerPath, 'utf8').trim(), '*');
+      assert.equal(sha256File(dbPath), dbHash);
+    } finally {
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+
+  // B. Locked-out install already bound to 127.0.0.1 -> stays local without creating marker
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-offline-local-'));
+    try {
+      const xml = `<Config>\n  <BindAddress>127.0.0.1</BindAddress>\n  <Port>7878</Port>\n  <ApiKey>${offlineKey}</ApiKey>\n  <AuthenticationMethod>Forms</AuthenticationMethod>\n</Config>\n`;
+      const {varDir, configPath, markerPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {xml});
+      const dbHash = createArrDb(path.join(varDir, 'radarr.db'), {users: 0});
+
+      const res = await runWithEnv(['recover', 'radarr'], {...process.env, MEDIA_STACK_ROOT: tmp});
+      assert.equal(res.code, 0, res.out);
+      const outXml = fs.readFileSync(configPath, 'utf8');
+      assert.match(outXml, /<BindAddress>127\.0\.0\.1<\/BindAddress>/);
+      assert.match(outXml, /<AuthenticationMethod>None<\/AuthenticationMethod>/);
+      assert.ok(!fs.existsSync(markerPath));
+      assert.equal(sha256File(path.join(varDir, 'radarr.db')), dbHash);
+    } finally {
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+
+  // C. Existing install WITH a configured user -> untouched by both `recover` and `install`
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-offline-existing-user-'));
+    const binDir = path.join(tmp, 'bin');
+    fs.mkdirSync(binDir, {recursive: true});
+    fs.writeFileSync(path.join(binDir, 'apk'), '#!/bin/sh\nif [ "$1" = "--print-arch" ]; then echo x86_64; fi\nexit 0\n', {mode: 0o755});
+    try {
+      const xml = `<Config>\n  <BindAddress>*</BindAddress>\n  <Port>7878</Port>\n  <ApiKey>${offlineKey}</ApiKey>\n  <AuthenticationMethod>Forms</AuthenticationMethod>\n</Config>\n`;
+      const {varDir, configPath, markerPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {xml});
+      const dbHash = createArrDb(path.join(varDir, 'radarr.db'), {users: 1});
+
+      for (const cmd of ['recover', 'install']) {
+        const res = await runWithEnv([cmd, 'radarr'], {...process.env, MEDIA_STACK_ROOT: tmp, PATH: `${binDir}:${process.env.PATH}`});
+        assert.equal(res.code, 0, res.out);
+        assert.equal(fs.readFileSync(configPath, 'utf8'), xml, `${cmd} must not modify configured install`);
+        assert.ok(!fs.existsSync(markerPath));
+        assert.equal(sha256File(path.join(varDir, 'radarr.db')), dbHash);
+      }
+    } finally {
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+
+  // D. Fail-safe guards when DB exists: missing sqlite3, non-empty -wal, PostgresHost, or PostgresMainDbConnectionString
+  for (const mode of ['no-sqlite3', 'dirty-wal', 'postgres-host', 'postgres-conn']) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `media-stack-failsafe-${mode}-`));
+    try {
+      const extraXml = mode === 'postgres-host'
+        ? '  <PostgresHost>127.0.0.1</PostgresHost>\n'
+        : mode === 'postgres-conn'
+          ? '  <PostgresMainDbConnectionString>Host=127.0.0.1;Database=radarr</PostgresMainDbConnectionString>\n'
+          : '';
+      const xml = `<Config>\n  <BindAddress>*</BindAddress>\n  <Port>7878</Port>\n${extraXml}  <ApiKey>${offlineKey}</ApiKey>\n  <AuthenticationMethod>Forms</AuthenticationMethod>\n</Config>\n`;
+      const {varDir, configPath, markerPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {xml});
+      createArrDb(path.join(varDir, 'radarr.db'), {users: 0});
+      if (mode === 'dirty-wal') fs.writeFileSync(path.join(varDir, 'radarr.db-wal'), 'pending-wal-data');
+
+      const env = {...process.env, MEDIA_STACK_ROOT: tmp};
+      if (mode === 'no-sqlite3') env.PATH = buildRestrictedBinDir(path.join(tmp, 'restricted-bin'));
+
+      const res = await runWithEnv(['recover', 'radarr'], env);
+      assert.equal(res.code, 0, `${mode}: ${res.out}`);
+      assert.equal(fs.readFileSync(configPath, 'utf8'), xml, `${mode} must fail safe without changing config.xml`);
+      assert.ok(!fs.existsSync(markerPath));
+    } finally {
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+
+  // E. XML comments before real tags must not fool xml_get or xml_set
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-xml-comments-'));
+    try {
+      const xml = `<Config>\n  <!-- <BindAddress>*</BindAddress> <AuthenticationMethod>Forms</AuthenticationMethod> -->\n  <BindAddress>*</BindAddress>\n  <Port>7878</Port>\n  <ApiKey>${offlineKey}</ApiKey>\n  <AuthenticationMethod>Forms</AuthenticationMethod>\n</Config>\n`;
+      const {varDir, configPath, markerPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {xml});
+      createArrDb(path.join(varDir, 'radarr.db'), {users: 0});
+
+      const res = await runWithEnv(['recover', 'radarr'], {...process.env, MEDIA_STACK_ROOT: tmp});
+      assert.equal(res.code, 0, res.out);
+      const outXml = fs.readFileSync(configPath, 'utf8');
+      assert.match(outXml, /<!-- <BindAddress>\*<\/BindAddress> <AuthenticationMethod>Forms<\/AuthenticationMethod> -->/);
+      assert.match(outXml, /\n {2}<BindAddress>127\.0\.0\.1<\/BindAddress>/);
+      assert.match(outXml, /\n {2}<AuthenticationMethod>None<\/AuthenticationMethod>/);
+      assert.equal(fs.readFileSync(markerPath, 'utf8').trim(), '*');
+    } finally {
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+});
+
+test('runtime online recovery unlocks locked-out installs even without sqlite3, while leaving existing users untouched', async () => {
+  // A. Locked-out install running on server without sqlite3 in PATH (and non-empty UrlBase) -> recovers via API, restarts, then promotes after user setup
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-online-recover-'));
+    const prev = {hostConfig: stores.radarr.hostConfig, restarts: stores.radarr.restarts, onRestart: stores.radarr.onRestart, urlBase: stores.radarr.urlBase};
+    let proc;
+    try {
+      const restrictedPath = buildRestrictedBinDir(path.join(tmp, 'restricted-bin'));
+      const lockedXml = `<Config>\n  <BindAddress>*</BindAddress>\n  <Port>7878</Port>\n  <UrlBase>/radarr</UrlBase>\n  <ApiKey>${KEYS.radarr}</ApiKey>\n  <AuthenticationMethod>Forms</AuthenticationMethod>\n</Config>\n`;
+      const {varDir, configPath, markerPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {xml: lockedXml});
+      const dbPath = path.join(varDir, 'radarr.db');
+      const dbHash = createArrDb(dbPath, {users: 0});
+
+      stores.radarr.restarts = 0;
+      stores.radarr.urlBase = '/radarr';
+      stores.radarr.hostConfig = {bindAddress: '*', authenticationMethod: 'forms', username: '', password: ''};
+      // Simulate Kestrel reloading config.xml on /system/restart.
+      stores.radarr.onRestart = () => {
+        const cur = fs.readFileSync(configPath, 'utf8');
+        const bind = cur.match(/<BindAddress>([^<]+)<\/BindAddress>/)?.[1] || '*';
+        const am = (cur.match(/<AuthenticationMethod>([^<]+)<\/AuthenticationMethod>/)?.[1] || 'None').toLowerCase();
+        stores.radarr.hostConfig = {
+          ...stores.radarr.hostConfig,
+          bindAddress: bind,
+          authenticationMethod: am,
+        };
+      };
+
+      proc = spawnDetached(['run', 'radarr'], {
+        ...process.env,
+        PATH: restrictedPath,
+        MEDIA_STACK_ROOT: tmp,
+        MEDIA_STACK_AUTH_POLL: '0.1',
+        MEDIA_STACK_RESTART_DELAY: '0',
+        MEDIA_STACK_RESTART_WAIT: '0',
+      });
+
+      await waitFor(
+        () => (stores.radarr.restarts || 0) >= 1 && stores.radarr.hostConfig.authenticationMethod === 'none' && proc.getOut().includes('Homedroid media stack: recovered Radarr on this phone (http://127.0.0.1:7878)'),
+        8000,
+        () => proc.getOut()
+      );
+      const recoveredXml = fs.readFileSync(configPath, 'utf8');
+      assert.match(recoveredXml, /<BindAddress>127\.0\.0\.1<\/BindAddress>/);
+      assert.match(recoveredXml, /<AuthenticationMethod>None<\/AuthenticationMethod>/);
+      assert.match(recoveredXml, /<UrlBase>\/radarr<\/UrlBase>/);
+      assert.match(recoveredXml, new RegExp(`<ApiKey>${KEYS.radarr}</ApiKey>`));
+      assert.equal(fs.readFileSync(markerPath, 'utf8').trim(), '*');
+      assert.equal(sha256File(dbPath), dbHash);
+
+      // Simulate user creating credentials in the first-run modal.
+      fs.writeFileSync(configPath, `<Config>\n  <BindAddress>127.0.0.1</BindAddress>\n  <Port>7878</Port>\n  <UrlBase>/radarr</UrlBase>\n  <ApiKey>${KEYS.radarr}</ApiKey>\n  <AuthenticationMethod>Forms</AuthenticationMethod>\n</Config>\n`, {mode: 0o600});
+      stores.radarr.hostConfig = {bindAddress: '127.0.0.1', authenticationMethod: 'forms', username: 'alice', password: 'hashed'};
+
+      await waitFor(
+        () => (stores.radarr.restarts || 0) >= 2 && !fs.existsSync(markerPath) && proc.getOut().includes('Radarr login is set and now reachable on your network.'),
+        8000,
+        () => proc.getOut()
+      );
+      const promotedXml = fs.readFileSync(configPath, 'utf8');
+      assert.match(promotedXml, /<BindAddress>\*<\/BindAddress>/);
+      assert.match(promotedXml, /<AuthenticationMethod>Forms<\/AuthenticationMethod>/);
+      assert.match(promotedXml, new RegExp(`<ApiKey>${KEYS.radarr}</ApiKey>`));
+      assert.equal(sha256File(dbPath), dbHash);
+    } finally {
+      if (proc) await proc.killAndWait();
+      Object.assign(stores.radarr, prev);
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+
+  // B. Configured account online -> untouched by both `recover` and `run`
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-online-configured-'));
+    const prev = {hostConfig: stores.radarr.hostConfig, restarts: stores.radarr.restarts, onRestart: stores.radarr.onRestart};
+    let proc;
+    try {
+      const restrictedPath = buildRestrictedBinDir(path.join(tmp, 'restricted-bin'));
+      const xml = `<Config>\n  <BindAddress>*</BindAddress>\n  <Port>7878</Port>\n  <ApiKey>${KEYS.radarr}</ApiKey>\n  <AuthenticationMethod>Forms</AuthenticationMethod>\n</Config>\n`;
+      const {varDir, configPath, markerPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {xml});
+      const dbPath = path.join(varDir, 'radarr.db');
+      const dbHash = createArrDb(dbPath, {users: 1});
+
+      stores.radarr.restarts = 0;
+      stores.radarr.onRestart = null;
+      stores.radarr.hostConfig = {bindAddress: '*', authenticationMethod: 'forms', username: 'alice', password: 'hashed'};
+
+      const rec = await runWithEnv(['recover', 'radarr'], {
+        ...process.env,
+        PATH: restrictedPath,
+        MEDIA_STACK_ROOT: tmp,
+      });
+      assert.equal(rec.code, 0, rec.out);
+      assert.equal(fs.readFileSync(configPath, 'utf8'), xml);
+      assert.equal(stores.radarr.restarts, 0);
+
+      proc = spawnDetached(['run', 'radarr'], {
+        ...process.env,
+        PATH: restrictedPath,
+        MEDIA_STACK_ROOT: tmp,
+        MEDIA_STACK_AUTH_POLL: '0.1',
+        MEDIA_STACK_RESTART_DELAY: '0',
+        MEDIA_STACK_RESTART_WAIT: '0',
+      });
+      await waitFor(() => proc.getOut().includes('Homedroid connects Radarr to the other media apps for you.'), 8000, () => proc.getOut());
+      await new Promise(r => setTimeout(r, 300));
+      assert.equal(fs.readFileSync(configPath, 'utf8'), xml);
+      assert.ok(!fs.existsSync(markerPath));
+      assert.equal(sha256File(dbPath), dbHash);
+      assert.equal(stores.radarr.restarts, 0);
+    } finally {
+      if (proc) await proc.killAndWait();
+      Object.assign(stores.radarr, prev);
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+});
+
+test('xml_set replaces multiline and duplicate XML tags cleanly and online recovery surfaces restart failure', async () => {
+  // A. Multiline + duplicate BindAddress during offline recovery leaves exactly one 127.0.0.1 entry
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-xml-multiline-'));
+    try {
+      const offlineKey = 'e'.repeat(32);
+      const xml = [
+        '<Config>',
+        '  <BindAddress>',
+        '    *',
+        '  </BindAddress>',
+        '  <Port>7878</Port>',
+        `  <ApiKey>${offlineKey}</ApiKey>`,
+        '  <AuthenticationMethod>',
+        '    Forms',
+        '  </AuthenticationMethod>',
+        '  <BindAddress>*</BindAddress>',
+        '</Config>',
+        '',
+      ].join('\n');
+      const {varDir, configPath, markerPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {xml});
+      createArrDb(path.join(varDir, 'radarr.db'), {users: 0});
+
+      const res = await runWithEnv(['recover', 'radarr'], {...process.env, MEDIA_STACK_ROOT: tmp});
+      assert.equal(res.code, 0, res.out);
+      const outXml = fs.readFileSync(configPath, 'utf8');
+      assert.equal((outXml.match(/<BindAddress>/g) || []).length, 1);
+      assert.equal((outXml.match(/<AuthenticationMethod>/g) || []).length, 1);
+      assert.match(outXml, /<BindAddress>127\.0\.0\.1<\/BindAddress>/);
+      assert.match(outXml, /<AuthenticationMethod>None<\/AuthenticationMethod>/);
+      assert.doesNotMatch(outXml, /<BindAddress>[\s\S]*\*[\s\S]*<\/BindAddress>/);
+      assert.equal(fs.readFileSync(markerPath, 'utf8').trim(), '*');
+    } finally {
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
+  }
+
+  // B. Online recovery where POST /system/restart fails must report failure instead of false recovery
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-stack-recover-fail-restart-'));
+    const prev = {
+      hostConfig: stores.radarr.hostConfig,
+      restarts: stores.radarr.restarts,
+      onRestart: stores.radarr.onRestart,
+      failRestart: stores.radarr.failRestart,
+    };
+    try {
+      const restrictedPath = buildRestrictedBinDir(path.join(tmp, 'restricted-bin'));
+      const xml = `<Config>\n  <BindAddress>*</BindAddress>\n  <Port>7878</Port>\n  <ApiKey>${KEYS.radarr}</ApiKey>\n  <AuthenticationMethod>Forms</AuthenticationMethod>\n</Config>\n`;
+      const {varDir, configPath} = setupAppRoot(tmp, 'radarr', 'Radarr', {xml});
+      createArrDb(path.join(varDir, 'radarr.db'), {users: 0});
+
+      stores.radarr.restarts = 0;
+      stores.radarr.onRestart = null;
+      stores.radarr.failRestart = true;
+      stores.radarr.hostConfig = {bindAddress: '*', authenticationMethod: 'forms', username: '', password: ''};
+
+      const res = await runWithEnv(['recover', 'radarr'], {
+        ...process.env,
+        PATH: restrictedPath,
+        MEDIA_STACK_ROOT: tmp,
+      });
+      assert.notEqual(res.code, 0, 'failed /system/restart must exit non-zero');
+      assert.match(res.out, /needs a service restart/);
+      assert.doesNotMatch(res.out, /recovered Radarr on this phone/);
+      assert.match(fs.readFileSync(configPath, 'utf8'), /<BindAddress>127\.0\.0\.1<\/BindAddress>/);
+    } finally {
+      Object.assign(stores.radarr, prev);
+      fs.rmSync(tmp, {recursive: true, force: true});
+    }
   }
 });

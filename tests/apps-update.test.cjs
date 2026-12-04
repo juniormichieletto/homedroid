@@ -68,3 +68,15 @@ test('pypi apps declare package and venv matching install script', () => {
     assert.ok(app.install.includes(app.update.package), `${app.id} install script must install ${app.update.package}`);
   }
 });
+
+test('arr apps declare valid authSetup specs for dashboard credential setup', () => {
+  const byId = new Map(catalog.map(a => [a.id, a]));
+  for (const id of ['prowlarr', 'radarr', 'sonarr']) {
+    assert.ok(byId.get(id)?.authSetup, `${id} must declare authSetup`);
+  }
+  for (const app of catalog.filter(a => a.authSetup)) {
+    assert.equal(app.authSetup.kind, 'arr', `${app.id} authSetup.kind must be "arr"`);
+    assert.ok(typeof app.authSetup.config === 'string' && app.authSetup.config.startsWith('/'), `${app.id} authSetup.config must be an absolute guest path`);
+    assert.ok(['v1', 'v3'].includes(app.authSetup.api), `${app.id} authSetup.api must be v1 or v3`);
+  }
+});

@@ -233,6 +233,7 @@ class ServerService : Service() {
         else paths.writeShellRc(null, null)
         val cfg = Config(this)
         supervisor = Supervisor(paths, Services.enabled(this, paths, cfg)).also { it.start() }
+        Dashboard.refreshDomains()
         // tailscaled keeps its own state, but settings changed while it was off still need applying.
         if (cfg.tailscaleEnabled) Thread({ Tailscale(paths, cfg).apply() }, "tailscale-up").apply { isDaemon = true; start() }
     }

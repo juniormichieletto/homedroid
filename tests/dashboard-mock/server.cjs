@@ -109,6 +109,22 @@ function createMockServer({log = console.warn, jobStepMs = 350, delayMs = 800} =
     }
     const a = need(p.apps.find(x => x.def.id === id), 'No such module');
     if (action === 'enable' || action === 'disable') { a.enabled = action === 'enable'; return ok; }
+    if (action === 'setup-login') {
+      if (a.def.authSetup?.kind !== 'arr') fail(400, `${a.def.name} does not support dashboard login setup`);
+      if (!a.installed) fail(409, `${a.def.name} isn't installed`);
+      if (!a.enabled) fail(409, `Turn ${a.def.name} on first`);
+      if (!a.loginPending) fail(409, `${a.def.name} login is already configured`);
+      const u = String(b.username ?? '').trim(), pw = String(b.password ?? '');
+      if (!u) fail(400, 'Enter a username');
+      if (u.length > 64 || /[\x00-\x1f\x7f]/.test(u)) fail(400, 'Username contains invalid control characters');
+      if (!pw) fail(400, 'Enter a password');
+      if (pw.length < 8) fail(400, 'Use a password of at least 8 characters');
+      if (pw.length > 128 || /[\x00-\x1f\x7f]/.test(pw)) fail(400, 'Password contains invalid control characters');
+      if (pw === '********') fail(400, 'Choose a different password');
+      if ('confirmPassword' in b && b.confirmPassword !== null && pw !== String(b.confirmPassword)) fail(400, 'Passwords do not match');
+      a.loginPending = false;
+      return {ok: true, exposedToLan: true};
+    }
     if (!['install', 'update', 'remove', 'clear'].includes(action)) fail(404, 'Unknown module action');
     if (['update', 'clear'].includes(action) && !a.installed) fail(409, `${a.def.name} isn't installed`);
     // As LibraryDeleteCore: deleting a library takes the typed word too.
@@ -118,6 +134,8 @@ function createMockServer({log = console.warn, jobStepMs = 350, delayMs = 800} =
     const verb = {install: 'Installing', update: 'Updating', remove: 'Removing', clear: 'Clearing'}[action];
     return job(p, `${verb} ${a.def.name}`, () => {
       a.installed = action !== 'remove'; if (action === 'install') a.enabled = true;
+      if (action === 'install' || action === 'clear') a.loginPending = a.def.authSetup?.kind === 'arr';
+      else if (action === 'remove') a.loginPending = false;
       if (action === 'update') {
         a.updatedAt = Date.now();
         const ver = a.update?.availableVersion || a.update?.installedVersion || 'latest';

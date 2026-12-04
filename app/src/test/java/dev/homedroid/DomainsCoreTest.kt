@@ -196,4 +196,34 @@ class DomainsCoreTest {
         assertEquals(listOf(3000L), DomainsCore.filterLogs(lines, "a.com", "5", 100).map { it.getLong("time") })
         assertEquals(listOf(5000L, 2000L), DomainsCore.filterLogs(lines, "", "404", 100).map { it.getLong("time") })
     }
+
+    @Test fun pendingLoginBlocksManagedProxiesByAppOrRawPort() {
+        val radarr = AppDef(
+            id = "radarr", name = "Radarr", description = "d", port = 7878, size = "100 MB",
+            install = "true", uninstall = "true", data = emptyList(), run = emptyList(),
+            env = emptyMap(), storagePath = null, storageLabel = null, storageShared = null,
+            noticePattern = null, noticeText = null, images = emptyMap(), services = emptyList(),
+            arches = emptyList(), authSetup = AuthSetupSpec("arr", "/var/lib/radarr/config.xml", "v3"),
+        )
+        val blockedByApp = DomainsCore.pendingLoginBlock(JSONObject().put("type", "app").put("id", "radarr"), listOf(radarr))
+        assertNotNull(blockedByApp)
+        assertEquals("Radarr login is not set up yet", blockedByApp!!.why)
+
+        val blockedByPort = DomainsCore.pendingLoginBlock(JSONObject().put("type", "port").put("port", 7878), listOf(radarr))
+        assertNotNull(blockedByPort)
+        assertEquals("Radarr login is not set up yet", blockedByPort!!.why)
+
+        assertNull(DomainsCore.pendingLoginBlock(JSONObject().put("type", "app").put("id", "jellyfin"), listOf(radarr)))
+        assertNull(DomainsCore.pendingLoginBlock(JSONObject().put("type", "port").put("port", 8096), listOf(radarr)))
+        assertNull(DomainsCore.pendingLoginBlock(JSONObject().put("type", "app").put("id", "radarr"), emptyList()))
+        assertNull(DomainsCore.pendingLoginBlock(JSONObject().put("type", "port").put("port", 7878), emptyList()))
+
+        val caddy = DomainsCore.caddyConfig(
+            listOf(Site("radarr.example.com", "tok", emptyMap(), emptyList(), blockedByPort!!)),
+            null,
+            "/tmp/access.log",
+        )
+        assertTrue(caddy.contains("respond \"Radarr login is not set up yet\" 502"))
+        assertFalse(caddy.contains("reverse_proxy 127.0.0.1:7878"))
+    }
 }

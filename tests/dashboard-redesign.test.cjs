@@ -294,3 +294,98 @@ test('Vaultwarden setup guide renders all steps and module card shows Setup guid
   assert.doesNotMatch(card, />.*Open</);
   assert.match(modCtx.exports.modCard(jfApp), />.*Open</);
 });
+
+test('arr module cards hide LAN Open while local-only loginSetup is pending and setupAppLogin posts credentials', async () => {
+  const modSlice = script.slice(script.indexOf('// ---- Modules'), script.indexOf('const findMod ='));
+  const makeCtx = host => {
+    const ctx = vm.createContext({
+      esc: s => String(s ?? ''),
+      icon: name => `<i-${name}/>`,
+      badge: st => `<badge>${st}</badge>`,
+      appUrl: p => `http://${host}:${p}`,
+      GUIDES: {},
+      tailscaleInfo: () => '',
+      setHTML() {},
+      renderJob() {},
+      $: () => ({}),
+      api: async () => ({}),
+      node: null,
+    });
+    vm.runInContext(modSlice + '\nthis.exports = {modCard, setModules: m => { modules = m; }};', ctx);
+    return ctx.exports;
+  };
+  const pendingArr = {
+    id: 'radarr', name: 'Radarr', description: 'desc', port: 7878, openable: true, kind: 'app',
+    installed: true, enabled: true, state: 'running', update: {status: 'current'},
+    loginSetup: {pending: true, localOnly: true},
+  };
+  const lanMods = makeCtx('192.168.1.20');
+  lanMods.setModules({job: {running: false}, core: [], apps: [pendingArr]});
+  const lanCard = lanMods.modCard(pendingArr);
+  assert.match(lanCard, /data-act="setupAppLogin" data-id="radarr"/);
+  assert.match(lanCard, /Set up login/);
+  assert.doesNotMatch(lanCard, />.*Open</);
+
+  const localMods = makeCtx('127.0.0.1');
+  localMods.setModules({job: {running: false}, core: [], apps: [pendingArr]});
+  const localCard = localMods.modCard(pendingArr);
+  assert.match(localCard, /data-act="setupAppLogin" data-id="radarr"/);
+  assert.match(localCard, />.*Open</);
+
+  const doneArr = {...pendingArr, loginSetup: undefined};
+  const doneCard = lanMods.modCard(doneArr);
+  assert.doesNotMatch(doneCard, /setupAppLogin/);
+  assert.match(doneCard, />.*Open</);
+
+  const start = script.indexOf('async function setupAppLogin(b)');
+  const end = script.indexOf('\n// ---- Tailscale', start);
+  assert.ok(start > 0 && end > start);
+  const setupSlice = script.slice(start, end);
+
+  const calls = [], toasts = [];
+  let refreshed = 0, dialogResult = null, failApi = false;
+  const actionCtx = vm.createContext({
+    findMod: id => id === 'radarr' ? pendingArr : null,
+    appLoginDialog: async () => dialogResult,
+    toast: (msg, bad) => toasts.push({msg, bad: !!bad}),
+    refresh: () => { refreshed++; },
+    api: async (path, options) => {
+      calls.push({path, options});
+      if (failApi) throw new Error('Setup failed');
+      return {ok: true, exposedToLan: true};
+    },
+  });
+  vm.runInContext(setupSlice + '\nthis.setupAppLogin = setupAppLogin;', actionCtx);
+  const btn = {dataset: {id: 'radarr'}, disabled: false};
+
+  // Cancelled dialog does nothing.
+  dialogResult = null;
+  await actionCtx.setupAppLogin(btn);
+  assert.equal(calls.length, 0);
+
+  // Mismatched passwords never hit the API.
+  dialogResult = {username: 'admin', password: 'Password123', confirmPassword: 'OtherPassword'};
+  await actionCtx.setupAppLogin(btn);
+  assert.equal(calls.length, 0);
+  assert.equal(toasts[0].bad, true);
+  assert.match(toasts[0].msg, /do not match/);
+
+  // Happy path submits credentials, toasts, refreshes, and re-enables button.
+  dialogResult = {username: 'admin', password: 'Password123', confirmPassword: 'Password123'};
+  await actionCtx.setupAppLogin(btn);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, 'modules/radarr/setup-login');
+  assert.equal(calls[0].options.method, 'POST');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].options.body)), dialogResult);
+  assert.equal(btn.disabled, false);
+  assert.equal(refreshed, 1);
+  assert.match(toasts[1].msg, /restarting on your network/);
+
+  // Error path recovers button state and surfaces message.
+  failApi = true;
+  await actionCtx.setupAppLogin(btn);
+  assert.equal(btn.disabled, false);
+  assert.equal(refreshed, 2);
+  assert.equal(toasts[2].bad, true);
+  assert.equal(toasts[2].msg, 'Setup failed');
+});

@@ -197,3 +197,26 @@ test('the Cloudflare solver has its own log for the Logs button', async t => {
   assert.ok(lines.some(l => /Listening on 127\.0\.0\.1:8191/.test(l)));
   assert.ok(lines.some(l => /answered in \d+ ms/.test(l)));
 });
+
+test('mock arr apps expose loginSetup on install and support setup-login validation and completion', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.request('modules/radarr/install', 'POST')).status, 200);
+  await sleep(40);
+  const installed = (await f.request('modules')).data.apps.find(a => a.id === 'radarr');
+  assert.deepEqual(installed.loginSetup, {pending: true, localOnly: true});
+  assert.match(installed.notice, /Set up login/);
+
+  assert.equal((await f.request('modules/radarr/setup-login', 'POST', {username: '', password: 'Password123', confirmPassword: 'Password123'})).status, 400);
+  assert.equal((await f.request('modules/radarr/setup-login', 'POST', {username: 'admin', password: 'short', confirmPassword: 'short'})).status, 400);
+  assert.equal((await f.request('modules/radarr/setup-login', 'POST', {username: 'admin', password: '********', confirmPassword: '********'})).status, 400);
+  assert.equal((await f.request('modules/radarr/setup-login', 'POST', {username: 'admin', password: 'Password123', confirmPassword: 'OtherPassword'})).status, 400);
+
+  const ok = await f.request('modules/radarr/setup-login', 'POST', {username: 'admin', password: 'Password123', confirmPassword: 'Password123'});
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.data, {ok: true, exposedToLan: true});
+
+  const configured = (await f.request('modules')).data.apps.find(a => a.id === 'radarr');
+  assert.equal(configured.loginSetup, undefined);
+  assert.equal((await f.request('modules/radarr/setup-login', 'POST', {username: 'admin', password: 'Password123', confirmPassword: 'Password123'})).status, 409);
+  assert.equal((await f.request('modules/jellyfin/setup-login', 'POST', {username: 'admin', password: 'Password123', confirmPassword: 'Password123'})).status, 400);
+});
